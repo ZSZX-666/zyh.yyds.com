@@ -2978,9 +2978,10 @@ window.STUDENT_PACK = {"meta":{"systemId":"single_recruit_history_base","subject
   var CONF = {
     target: 0.5,      // 目标正确率
     band: 0.04,       // 允许在 50% 上下浮动的宽度
-    autoStart: true,  // 连「智能练习/开始刷题」也自动点
+    autoStart: false, // 由面板的「▶ 开始」统一负责回首页/选题量/开刷
     autoNext: true,   // 判完自动下一题
-    autoRestart: true,// 一组刷完自动再来一组
+    autoRestart: false,// 一组刷完自动再来一组（默认关闭：按设定题量做完就停）
+    sessionCount: 15, // 本次自动作答的题量（0 表示不限，跟随页面设置）
     minGap: 2250,
     maxGap: 2550
   };
@@ -2992,12 +2993,18 @@ window.STUDENT_PACK = {"meta":{"systemId":"single_recruit_history_base","subject
   })();
 
   var store = readStats();
+  try {
+    var savedCnt = LS && LS.getItem("drill.auto50.cnt");
+    if (savedCnt !== null && savedCnt !== undefined && savedCnt !== "") CONF.sessionCount = Number(savedCnt) || 0;
+  } catch (e) {}
   var byId = {};
   var indexed = false;
-  var running = true;
+  var running = false;
   var busyQid = null;
   var readyAt = 0;
   var lastNextAt = 0;
+  var sessionStart = 0;
+  var pendingNewSession = false;
 
   function readStats() {
     try { var r = JSON.parse((LS && LS.getItem(KEY)) || "{}"); return { n: r.n || 0, ok: r.ok || 0 }; }
@@ -3117,9 +3124,14 @@ window.STUDENT_PACK = {"meta":{"systemId":"single_recruit_history_base","subject
     if (Date.now() < readyAt) return;
     var v = document.getElementById("view");
     var screen = v ? v.dataset.screen : "";
-    if (CONF.autoRestart && screen === "result") {
-      var again = document.querySelector('[data-act="again"]');
-      if (again) { readyAt = Date.now() + gap() + 900; again.click(); }
+    if (screen === "result") {
+      if (CONF.autoRestart) {
+        var again = document.querySelector('[data-act="again"]');
+        if (again) { readyAt = Date.now() + gap() + 900; again.click(); return; }
+        return;
+      }
+      // 按设定题量做完就自动停下
+      stop();
       return;
     }
     if (CONF.autoStart && screen === "home") {
@@ -3130,8 +3142,11 @@ window.STUDENT_PACK = {"meta":{"systemId":"single_recruit_history_base","subject
   }
 
   function step() {
-    if (!running) return;
+    // 先排下一次心跳，暂停后恢复才不会「断了链」停死
     setTimeout(step, 260);
+    if (!running) return;
+    // 答满设定题量就自动停（不依赖页面的会话长度）
+    if (CONF.sessionCount && (store.n - sessionStart) >= CONF.sessionCount) { stop(); return; }
     if (!global.STUDENT_PACK) return;
     if (!indexed) indexQuestions();
 
@@ -3163,35 +3178,149 @@ window.STUDENT_PACK = {"meta":{"systemId":"single_recruit_history_base","subject
   }
 
   var pill = null;
+  var COUNT_LIST = [10, 15, 20, 30, 50, 0];
+
+  function chipStyle(on) {
+    return "padding:3px 9px;border-radius:999px;cursor:pointer;font:700 11px/1.6 inherit;" +
+      "border:1px solid " + (on ? "rgba(34,211,238,.9)" : "rgba(34,211,238,.32)") + ";" +
+      "background:" + (on ? "rgba(34,211,238,.22)" : "transparent") + ";" +
+      "color:" + (on ? "#dffaf5" : "#8fd7e8") + ";";
+  }
+
   function paint() {
     if (!pill) return;
     var pct = store.n ? Math.round((store.ok / store.n) * 100) : 0;
-    pill.textContent = (running ? "🤖 自动作答中" : "⏸ 已暂停") +
-      " · 已答 " + store.n + " · 正确率 " + pct + "%" + (running ? " · 点我暂停" : " · 点我继续");
+    var state = pill.querySelector("#apState");
+    var sw = pill.querySelector("#apSwitch");
+    var status = pill.querySelector("#apStatus");
+    var tip = pill.querySelector("#apTip");
+    var box = pill.querySelector("#apChips");
+    if (state) state.textContent = running ? "· 运行中" : "· 已停止";
+    if (sw) {
+      sw.textContent = running ? "⏸ 暂停" : "▶ 开始";
+      sw.setAttribute("style", "padding:4px 11px;border-radius:999px;cursor:pointer;white-space:nowrap;font:700 12px/1.5 inherit;" +
+        "border:1px solid " + (running ? "rgba(248,113,113,.78)" : "rgba(34,211,238,.85)") + ";" +
+        "background:" + (running ? "rgba(248,113,113,.16)" : "rgba(34,211,238,.16)") + ";" +
+        "color:" + (running ? "#ffd9d9" : "#dffaf5"));
+    }
+    if (status) status.textContent = "已答 " + store.n + " 题 · 正确率 " + pct + "%" +
+      (running ? "　本次 " + Math.max(0, store.n - sessionStart) + "/" + (CONF.sessionCount || "∞") : "");
+    if (tip) tip.textContent = pendingNewSession
+      ? "已切换为 " + (CONF.sessionCount ? CONF.sessionCount + " 题" : "全部题量") + "，点「▶ 开始」重新开一组"
+      : "本次设定 " + (CONF.sessionCount ? CONF.sessionCount + " 题" : "全部题量") + "，做完自动停";
+    if (box) {
+      box.innerHTML = COUNT_LIST.map(function (n) {
+        return '<button type="button" data-cnt="' + n + '" style="' + chipStyle(n === CONF.sessionCount) + '">' +
+          (n ? n + " 题" : "全部") + "</button>";
+      }).join("");
+    }
   }
 
   function mountPill() {
     if (pill || !document.body) return;
     pill = document.createElement("div");
-    pill.style.cssText = "position:fixed;left:10px;bottom:78px;z-index:99999;padding:7px 12px;" +
-      "border-radius:999px;cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent;" +
-      "background:rgba(15,36,56,.92);color:#9fd8c8;border:1px solid rgba(34,211,238,.45);" +
-      "font:600 12px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;" +
-      "box-shadow:0 6px 18px rgba(0,0,0,.28)";
-    pill.addEventListener("click", function () { running ? stop() : start(); });
+    pill.id = "autoPanel";
+    pill.style.cssText = "position:fixed;left:10px;bottom:78px;z-index:99999;padding:9px 11px;" +
+      "border-radius:14px;user-select:none;-webkit-tap-highlight-color:transparent;max-width:238px;" +
+      "background:rgba(15,36,56,.95);color:#9fd8c8;border:1px solid rgba(34,211,238,.45);" +
+      "font:600 12px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;" +
+      "box-shadow:0 8px 22px rgba(0,0,0,.32)";
+    pill.innerHTML =
+      '<div style="display:flex;align-items:center;gap:8px">' +
+        '<span style="flex:1;white-space:nowrap">🤖 自动作答 <span id="apState"></span></span>' +
+        '<button id="apSwitch" type="button">▶ 开始</button>' +
+      "</div>" +
+      '<div id="apStatus" style="margin-top:6px;font-weight:500;color:#7fb6c4"></div>' +
+      '<div id="apChips" style="margin-top:7px;display:flex;gap:5px;flex-wrap:wrap"></div>' +
+      '<div id="apTip" style="margin-top:6px;font-weight:500;color:#5f93a8"></div>';
+    pill.addEventListener("click", function (e) {
+      var t = e.target;
+      if (!t || !t.getAttribute) return;
+      if (t.id === "apSwitch") { if (running) stop(); else start(); return; }
+      var c = t.getAttribute("data-cnt");
+      if (c !== null && c !== undefined && c !== "") setCount(Number(c));
+    });
     document.body.appendChild(pill);
     paint();
   }
 
-  function start() { running = true; busyQid = null; readyAt = 0; lastNextAt = 0; paint(); }
+  function setCount(n) {
+    CONF.sessionCount = n;
+    try { LS && LS.setItem("drill.auto50.cnt", String(n)); } catch (e) {}
+    var v = document.getElementById("view");
+    var inPractice = !!(v && v.dataset.screen === "practice");
+    if (inPractice) {
+      // 答题中（含暂停中）换题量：先停、回首页，等用户点「▶ 开始」按新题量重开一组
+      running = false;
+      pendingNewSession = true;
+      var homeTab = document.querySelector('[data-route="home"]');
+      if (homeTab) homeTab.click();
+      var chipNow = document.querySelector('[data-count="' + n + '"]');
+      if (chipNow) chipNow.click();
+    } else {
+      pendingNewSession = false;
+      var pageChip = document.querySelector('[data-count="' + n + '"]');
+      if (pageChip) pageChip.click();
+    }
+    paint();
+  }
+
+  function start() {
+    running = true;
+    pendingNewSession = false;
+    busyQid = null;
+    readyAt = 0;
+    lastNextAt = 0;
+    var v0 = document.getElementById("view");
+    // 从答题中「继续」时不重置本次计数；新开一组时才从 0 算
+    if (!v0 || v0.dataset.screen !== "practice") sessionStart = store.n;
+    paint();
+
+    // 不在答题界面时：回首页 → 选中设定题量 → 点「开始刷题」
+    // 用「检查—重试」的写法，兼容页面重绘导致元素暂时找不到的情况
+    var tries = 0;
+    function step1() {
+      if (!running) return;
+      var v = document.getElementById("view");
+      var screen = v ? v.dataset.screen : "";
+      if (screen === "practice") { paint(); return; }
+      if (screen !== "home") {
+        var homeTab = document.querySelector('[data-route="home"]');
+        if (homeTab) homeTab.click();
+        if (++tries < 10) setTimeout(step1, 420);
+        return;
+      }
+      var chip = document.querySelector('[data-count="' + CONF.sessionCount + '"]');
+      if (!chip) {
+        if (++tries < 10) setTimeout(step1, 380);
+        else step2();
+        return;
+      }
+      if (chip.classList && chip.classList.contains("is-on")) { step2(); return; }
+      chip.click();
+      setTimeout(step2, 420);
+    }
+    function step2() {
+      if (!running) return;
+      var v = document.getElementById("view");
+      var screen = v ? v.dataset.screen : "";
+      if (screen === "practice") { paint(); return; }
+      var btn = document.querySelector('[data-act="quickStart"]');
+      if (btn) { btn.click(); paint(); return; }
+      if (++tries < 12) setTimeout(step1, 380);
+    }
+    step1();
+  }
+
   function stop() { running = false; paint(); }
 
   global.Auto50 = {
     config: CONF,
     start: start,
     stop: stop,
+    setCount: setCount,
     reset: function () { store = { n: 0, ok: 0 }; saveStats(); paint(); },
-    stats: function () { return { answered: store.n, correct: store.ok, rate: ratio(), running: running }; }
+    stats: function () { return { answered: store.n, correct: store.ok, rate: ratio(), running: running, count: CONF.sessionCount }; }
   };
 
   function boot() {
